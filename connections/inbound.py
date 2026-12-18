@@ -62,8 +62,11 @@ def work_on(event):
 
 
 def retry_waiting():
-    for event in InboundEvent.objects.filter(status="pending", next_try_at__lte=timezone.now()).order_by("id")[:50]:
-        work_on(event)
+    now = timezone.now()
+    for event in InboundEvent.objects.filter(status="pending", next_try_at__lte=now).order_by("id")[:50]:
+        # update() as a claim, so two workers never work on the same delivery
+        if InboundEvent.objects.filter(pk=event.pk, status="pending", next_try_at=event.next_try_at).update(next_try_at=now + timedelta(minutes=10)):
+            work_on(event)
 
 
 def forget_old():

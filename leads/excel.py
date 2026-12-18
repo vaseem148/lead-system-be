@@ -30,11 +30,18 @@ COLUMNS = {
 }
 
 
-def row(lead, columns):
-    return [COLUMNS[key][2](lead) for key in columns]
+HIDDEN = {"mobile": lambda l: phones.masked(l.mobile), "email": lambda l: phones.masked_email(l.email)}
 
 
-def workbook(leads, columns):
+def row(lead, columns, full=True):
+    """full=False: the same hidden numbers as on the screen, also inside names and answers."""
+    if full:
+        return [COLUMNS[key][2](lead) for key in columns]
+    values = [HIDDEN.get(key, COLUMNS[key][2])(lead) for key in columns]
+    return [phones.mask_text(value) if isinstance(value, str) and key not in HIDDEN else value for key, value in zip(columns, values)]
+
+
+def workbook(leads, columns, full=True):
     book = Workbook()
     sheet = book.active
     sheet.title = "Leads"
@@ -46,7 +53,7 @@ def workbook(leads, columns):
     sheet.row_dimensions[1].height = 22
 
     for number, lead in enumerate(leads, start=2):
-        for column, value in enumerate(row(lead, columns), start=1):
+        for column, value in enumerate(row(lead, columns, full), start=1):
             cell = sheet.cell(row=number, column=column)
             if isinstance(value, str):
                 # Always plain text: a name typed as "=HYPERLINK(...)" must never run as a formula.

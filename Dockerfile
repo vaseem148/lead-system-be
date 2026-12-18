@@ -1,4 +1,4 @@
-# The Django API and the worker. Built by docker-compose.yml.
+# The Django API and the worker. Built by Dokploy or docker-compose.yml.
 FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

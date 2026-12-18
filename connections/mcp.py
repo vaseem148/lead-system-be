@@ -10,7 +10,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 
-from accounts.models import User
+from accounts.models import Role, User
 from ads import changes, reports
 from ads.models import ChangeRequest
 from leads import listing
@@ -102,6 +102,10 @@ TOOLS = [
 ]
 
 
+# Claude sees every lead, always with the number hidden.
+CLAUDE = Role(name="Claude", sees=Role.Sees.ALL, can=[])
+
+
 def _number(value, default, top):
     return min(max(int(value), 1), top) if isinstance(value, (int, float)) else default
 
@@ -121,13 +125,13 @@ def run(name, args, key):
     if name == "find_leads":
         params = {name: str(args.get(name) or "") for name in ("status", "source", "kind")}
         params |= {"q": str(args.get("query") or ""), "days": "any", "queue": str(args.get("queue") or "all")}
-        leads = listing.filtered(params, key.created_by, owner=False)
+        leads = listing.filtered(params, key.created_by, CLAUDE)
         if params["queue"] == "all":
             leads = leads.filter(received_at__gte=listing.since(days))
         rows = listing.ordered(leads, "", params["queue"]).select_related("assigned_to")
         return {"total": leads.count(), "leads": [listing.lead_row(l, False) for l in rows[: _number(args.get("limit"), 20, 50)]]}
     if name == "get_lead":
-        return listing.lead_detail(_lead(args), False)
+        return listing.lead_detail(_lead(args), key.created_by, CLAUDE)
     if name == "campaign_report":
         return reports.campaign_report(days)
     if name == "propose_ad_change":
@@ -167,7 +171,7 @@ class ClaudeAuth(BaseAuthentication):
         if scheme.lower() != "bearer" or not token:
             raise AuthenticationFailed("Send the key as 'Authorization: Bearer <key>'.")
         key = ClaudeKey.objects.select_related("created_by").filter(
-            key_hash=token_hash(token.strip()), revoked_at=None, created_by__is_active=True, created_by__role=User.OWNER
+            key_hash=token_hash(token.strip()), revoked_at=None, created_by__is_active=True, created_by__role__is_owner=True
         ).first()
         if not key:
             raise AuthenticationFailed("This key is not active.")

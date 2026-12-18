@@ -95,10 +95,9 @@ class Preferences(models.Model):
     daily_summary = models.BooleanField(default=True)
     daily_summary_time = models.TimeField(default=time(20, 30))
     last_summary_on = models.DateField(null=True, blank=True)
-    # "" = nobody, "share" = the manager with the fewest open leads, or a user id
+    # "" = nobody, "share" = the person with the fewest open leads, from the roles that get new leads, or a user id
     assign_hiring = models.CharField(max_length=12, blank=True, default="share")
     assign_service = models.CharField(max_length=12, blank=True, default="share")
-    manager_can_call = models.BooleanField(default=True)
     hiring_words = models.TextField(default="hiring, job, vacancy, career, interview, applicant, recruit, resume, walk-in, velai")
     wa_hiring = models.TextField(default="Hi {name}, thank you for applying. When can we call you about the job?")
     wa_service = models.TextField(default="Hi {name}, thank you for your enquiry. When can we call you about the service?")
@@ -140,6 +139,7 @@ class ExportLink(models.Model):
     columns = models.JSONField()
     created_at = models.DateTimeField(default=timezone.now)
     expires_at = models.DateTimeField()
+    full = models.BooleanField(default=True, help_text="False = numbers hidden, as its maker sees them")
     used_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:

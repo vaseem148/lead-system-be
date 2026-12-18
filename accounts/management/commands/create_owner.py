@@ -4,7 +4,7 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.core.management.base import BaseCommand, CommandError
 
-from accounts.models import User
+from accounts.models import Role, User
 
 
 class Command(BaseCommand):
@@ -25,5 +25,5 @@ class Command(BaseCommand):
             validate_password(password)
         except ValidationError as error:
             raise CommandError(" ".join(error.messages))
-        User.objects.create_user(username=username, password=password, name=name, role=User.OWNER)
+        User.objects.create_user(username=username, password=password, name=name, role=Role.objects.get(is_owner=True))
         self.stdout.write(self.style.SUCCESS(f"Owner {name} can now sign in as {username}."))

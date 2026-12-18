@@ -7,7 +7,8 @@ from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.auth import IsOwner
+from accounts.auth import IsOwner, acting_role, may
+from leads import phones
 from leads.secrets import token_hash
 
 from . import catalog, inbound, meta
@@ -26,17 +27,18 @@ def _card(key):
 
 
 class Connections(APIView):
-    permission_classes = [IsOwner]
+    permission_classes = [may("connections")]
 
     def get(self, request):
         return Response(catalog.all_cards())
 
 
 class OneConnection(APIView):
-    permission_classes = [IsOwner]
+    permission_classes = [may("connections")]
 
     def get(self, request, key):
         _item(key)
+        shown = str if acting_role(request).may("numbers") else phones.mask_text  # some people type a number as their name
         events = InboundEvent.objects.filter(source=key).select_related("lead")[:12]
         return Response(
             _card(key)
@@ -44,7 +46,7 @@ class OneConnection(APIView):
                 "events": [
                     {
                         "id": e.id, "status": e.status, "note": e.error, "at": e.received_at,
-                        "lead": {"id": e.lead.id, "name": e.lead.name} if e.lead else None,
+                        "lead": {"id": e.lead.id, "name": shown(e.lead.name)} if e.lead else None,
                     }
                     for e in events
                 ]
@@ -79,7 +81,7 @@ class OneConnection(APIView):
 
 
 class TestConnection(APIView):
-    permission_classes = [IsOwner]
+    permission_classes = [may("connections")]
 
     def post(self, request, key):
         item, connection = _item(key), Connection.get(key)
@@ -100,7 +102,7 @@ class TestConnection(APIView):
 
 
 class SyncNow(APIView):
-    permission_classes = [IsOwner]
+    permission_classes = [may("connections")]
 
     def post(self, request, key):
         if key != "meta":
@@ -120,7 +122,7 @@ class SyncNow(APIView):
 class ReleaseEvent(APIView):
     """'Not spam' and 'Try again' on a delivery."""
 
-    permission_classes = [IsOwner]
+    permission_classes = [may("connections")]
 
     def post(self, request, pk):
         event = get_object_or_404(InboundEvent, pk=pk, status__in=["spam", "failed", "pending"])

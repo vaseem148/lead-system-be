@@ -1,4 +1,4 @@
-"""Filters, counts and the shape of a lead in the API. The manager view is masked here, on the server."""
+"""Filters, counts and the shape of a lead in the API. What a role may not see is left out here, on the server."""
 from datetime import datetime, time, timedelta
 
 from django.db.models import Case, Count, IntegerField, Q, Value, When
@@ -42,25 +42,33 @@ def queue_filter(queue, user, prefs):
     }[queue]()
 
 
-def search(leads, text, owner):
+def visible(user, role):
+    """The leads this person may open at all."""
+    if role.is_owner or role.sees == "all":
+        return Lead.objects.all()
+    own = Q(assigned_to=user)
+    return Lead.objects.filter(own if role.sees == "own" else own | Q(kind=role.sees))
+
+
+def search(leads, text, full):
     text = text.strip()[:80]
     if not text:
         return leads
     found = Q(name__icontains=text) | Q(town__icontains=text) | Q(ad_or_form__icontains=text)
     digits = "".join(c for c in text if c.isdigit())
-    if owner:
+    if full:
         found |= Q(email__icontains=text)
         if len(digits) >= 3:
             found |= Q(mobile__contains=digits)
     elif len(digits) >= 10:
-        # A manager finds a caller by the full number, but cannot guess hidden numbers digit by digit.
+        # With hidden numbers, a caller is found by the full number. Guessing digit by digit does not work.
         found |= Q(mobile=phones.normalise(text))
     return leads.filter(found)
 
 
-def filtered(params, user, owner, skip=()):
+def filtered(params, user, role, skip=()):
     """skip: filters to leave out, used for the counts beside each filter choice."""
-    leads = search(Lead.objects.all(), params.get("q", ""), owner)
+    leads = search(visible(user, role), params.get("q", ""), role.may("numbers"))
     days = params.get("days", "7")
     if params.get("from") or params.get("to"):
         start, end = _day(params.get("from")), _day(params.get("to"))
@@ -113,13 +121,13 @@ def counts(leads):
     )
 
 
-def lead_row(lead, owner):
+def lead_row(lead, full):
     now = timezone.now()
     is_open = lead.status in OPEN_STATUSES
     return {
         "id": lead.id,
-        "name": lead.name if owner else phones.mask_text(lead.name),
-        "mobile": phones.pretty(lead.mobile) if owner else phones.masked(lead.mobile),
+        "name": lead.name if full else phones.mask_text(lead.name),
+        "mobile": phones.pretty(lead.mobile) if full else phones.masked(lead.mobile),
         "has_mobile": bool(lead.mobile),
         "town": lead.town,
         "kind": lead.kind,
@@ -135,16 +143,17 @@ def lead_row(lead, owner):
     }
 
 
-def lead_detail(lead, owner):
-    hide = (lambda text: text) if owner else phones.mask_text
+def lead_detail(lead, user, role):
+    full = role.may("numbers")
+    hide = (lambda text: text) if full else phones.mask_text
     others = []
     if lead.mobile:
         others = [
             {"id": o.id, "kind": o.kind, "status": o.status, "source": o.source, "received_at": o.received_at}
-            for o in Lead.objects.filter(mobile=lead.mobile).exclude(pk=lead.pk)[:5]
+            for o in visible(user, role).filter(mobile=lead.mobile).exclude(pk=lead.pk)[:5]
         ]
-    return lead_row(lead, owner) | {
-        "email": lead.email if owner else phones.masked_email(lead.email),
+    return lead_row(lead, full) | {
+        "email": lead.email if full else phones.masked_email(lead.email),
         "campaign": lead.campaign.name if lead.campaign else "",
         "ad_set": lead.ad_set.name if lead.ad_set else "",
         "answers": [{"q": hide(a.get("q", "")), "a": hide(a.get("a", ""))} for a in lead.answers],

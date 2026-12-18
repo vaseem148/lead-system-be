@@ -10,7 +10,7 @@ from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
 
-from accounts.models import User
+from accounts.models import Role, User
 from ads.models import AdSet, Campaign, ChangeRequest, DailyStat
 from leads.models import Activity, Kind, Lead, Preferences, Source, Status
 from leads.work import nice_time
@@ -56,8 +56,9 @@ class Command(BaseCommand):
         self.number = 0
         Lead.objects.filter(is_sample=True).delete()
         Campaign.objects.filter(is_sample=True).delete()
-        self.owner = self.person("owner", "Owner", User.OWNER)
-        self.managers = [self.person("manager", "Office manager", User.MANAGER), self.person("service", "Service desk", User.MANAGER)]
+        self.owner = self.person("owner", "Owner", Role.objects.get(is_owner=True))
+        manager = Role.objects.filter(name="Manager").first() or Role.objects.create(name="Manager", can=["call", "work", "assign", "share"])
+        self.managers = [self.person("manager", "Office manager", manager), self.person("service", "Service desk", manager)]
         Preferences.load()
         self.now = timezone.now().replace(second=0, microsecond=0)
         self.ads()

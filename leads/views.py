@@ -13,7 +13,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
-from accounts.auth import IsOwner, acts_as_owner
+from accounts.auth import IsOwner, acting_role, may
 from accounts.models import User
 
 from . import alerts, excel, listing, phones, secrets, work
@@ -27,30 +27,31 @@ LINK_MINUTES = 15
 
 class Leads(APIView):
     def get(self, request):
-        owner = acts_as_owner(request)
+        role = acting_role(request)
         params = request.query_params
         page = max(1, int(params["page"])) if params.get("page", "").isdigit() else 1
-        leads = listing.filtered(params, request.user, owner)
+        leads = listing.filtered(params, request.user, role)
         stats = listing.counts(leads)
         rows = listing.ordered(leads, params.get("sort"), params.get("queue", "all")).select_related("assigned_to")
         start = (page - 1) * PAGE
         answer = {
-            "leads": [listing.lead_row(lead, owner) for lead in rows[start : start + PAGE]],
+            "leads": [listing.lead_row(lead, role.may("numbers")) for lead in rows[start : start + PAGE]],
             "next_page": page + 1 if stats["shown"] > start + PAGE else None,
             "stats": stats,
         }
         if page == 1:
-            by_source = listing.filtered(params, request.user, owner, skip=("source",))
+            by_source = listing.filtered(params, request.user, role, skip=("source",))
             answer["sources"] = dict(by_source.values_list("source").annotate(n=Count("id")).order_by())
             prefs = Preferences.load()
             answer["queues"] = {
-                queue: Lead.objects.filter(listing.queue_filter(queue, request.user, prefs)).count()
+                queue: listing.visible(request.user, role).filter(listing.queue_filter(queue, request.user, prefs)).count()
                 for queue in ("action", "due", "mine", "unassigned")
             }
         return Response(answer)
 
     def post(self, request):
         """Add a lead by hand: a phone call or someone at the door."""
+        role = _needs(request, "work")
         data = request.data
         name = str(data.get("name", "")).strip()
         if not name:
@@ -70,39 +71,66 @@ class Leads(APIView):
             )
             if note:
                 work.note(lead, "note", note[:4000], request.user)
-        return Response({"lead": listing.lead_detail(lead, acts_as_owner(request)), "created": created}, status=201)
+            seen = listing.visible(request.user, role).filter(pk=lead.pk).exists()
+            if created and not seen:  # nobody adds a lead and then cannot open it
+                work.set_person(lead, request.user.id, request.user)
+                lead.save()
+        if not created and not seen:
+            raise ValidationError({"mobile": "This person is already a lead with someone else. Your enquiry was added there."})
+        return Response({"lead": listing.lead_detail(lead, request.user, role), "created": created}, status=201)
 
 
 class Board(APIView):
     """The same filters, one column per status."""
 
     def get(self, request):
-        owner = acts_as_owner(request)
+        role = acting_role(request)
         params = request.query_params
-        leads = listing.filtered(params, request.user, owner, skip=("status",))
+        leads = listing.filtered(params, request.user, role, skip=("status",))
         stats = listing.counts(leads)
         columns = []
         for status in Status.values:
             rows = listing.ordered(leads.filter(status=status), params.get("sort")).select_related("assigned_to")
             columns.append(
-                {"status": status, "count": stats[status], "leads": [listing.lead_row(l, owner) for l in rows[:BOARD_COLUMN]]}
+                {"status": status, "count": stats[status], "leads": [listing.lead_row(l, role.may("numbers")) for l in rows[:BOARD_COLUMN]]}
             )
         return Response({"columns": columns, "stats": stats})
 
 
-def _lead(pk):
-    return get_object_or_404(Lead.objects.select_related("assigned_to", "campaign", "ad_set"), pk=pk)
+def _needs(request, right):
+    role = acting_role(request)
+    if not role.may(right):
+        raise PermissionDenied("Your role does not allow this.")
+    return role
+
+
+def _lead(request, pk):
+    """404 for a lead this person may not see, the same as for one that does not exist."""
+    leads = listing.visible(request.user, acting_role(request))
+    return get_object_or_404(leads.select_related("assigned_to", "campaign", "ad_set"), pk=pk)
+
+
+def _shown(request, lead):
+    return listing.lead_detail(lead, request.user, acting_role(request))
+
+
+# Which right a change of each field needs.
+RIGHTS = {
+    "status": "work", "follow_up_at": "work", "assigned_to": "assign",
+    "name": "edit", "mobile": "edit", "email": "edit", "town": "edit", "kind": "edit",
+}
 
 
 class LeadDetail(APIView):
     def get(self, request, pk):
-        return Response(listing.lead_detail(_lead(pk), acts_as_owner(request)))
+        return Response(_shown(request, _lead(request, pk)))
 
     @transaction.atomic
     def patch(self, request, pk):
         get_object_or_404(Lead.objects.select_for_update(), pk=pk)
-        lead, data, user = _lead(pk), request.data, request.user
-        owner = acts_as_owner(request)
+        lead, data, user = _lead(request, pk), request.data, request.user
+        for right in {RIGHTS[name] for name in data if name in RIGHTS}:
+            _needs(request, right)
         if "status" in data:
             work.set_status(lead, data["status"], user, str(data.get("reason", "")))
         if "assigned_to" in data:
@@ -110,16 +138,13 @@ class LeadDetail(APIView):
         if "follow_up_at" in data:
             work.set_follow_up(lead, data["follow_up_at"], user)
         if {"name", "mobile", "email", "town", "kind"} & set(data):
-            if not owner:
-                raise PermissionDenied("Only the owner can change these details.")
             work.edit(lead, data, user)
         lead.save()
-        return Response(listing.lead_detail(lead, owner))
+        return Response(_shown(request, lead))
 
     def delete(self, request, pk):
-        if not acts_as_owner(request):
-            raise PermissionDenied("Only the owner can delete a lead.")
-        lead = _lead(pk)
+        _needs(request, "edit")
+        lead = _lead(request, pk)
         # The delivery id stays, so the source cannot bring the lead back. The person's details go.
         lead.inboundevent_set.update(payload={}, error="The lead was deleted")
         lead.delete()
@@ -128,23 +153,25 @@ class LeadDetail(APIView):
 
 class Notes(APIView):
     def post(self, request, pk):
+        _needs(request, "work")
         text = str(request.data.get("text", "")).strip()
         if not text:
             raise ValidationError({"text": "Write a note first."})
-        lead = _lead(pk)
+        lead = _lead(request, pk)
         work.note(lead, "note", text[:4000], request.user)
         lead.save(update_fields=["updated_at"])
-        return Response(listing.lead_detail(lead, acts_as_owner(request)), status=201)
+        return Response(_shown(request, lead), status=201)
 
 
 class Outcome(APIView):
     @transaction.atomic
     def post(self, request, pk):
+        _needs(request, "work")
         get_object_or_404(Lead.objects.select_for_update(), pk=pk)
-        lead = _lead(pk)
+        lead = _lead(request, pk)
         work.record_outcome(lead, request.data.get("outcome"), request.data, request.user)
         lead.save()
-        return Response(listing.lead_detail(lead, acts_as_owner(request)))
+        return Response(_shown(request, lead))
 
 
 class Contact(APIView):
@@ -154,10 +181,9 @@ class Contact(APIView):
     throttle_scope = "contact"
 
     def post(self, request, pk):
-        lead = _lead(pk)
-        if not acts_as_owner(request):
-            if not Preferences.load().manager_can_call:
-                raise PermissionDenied("The owner has turned off calls for managers.")
+        lead = _lead(request, pk)
+        if not acting_role(request).may("numbers"):
+            _needs(request, "call")
             if lead.assigned_to_id != request.user.id:
                 raise PermissionDenied("You can call leads that are assigned to you.")
         return Response({"url": work.contact_link(lead, request.data.get("channel"), request.user)})
@@ -166,8 +192,10 @@ class Contact(APIView):
 class Bulk(APIView):
     @transaction.atomic
     def post(self, request):
+        for right in {RIGHTS[name] for name in ("status", "assigned_to") if name in request.data}:
+            _needs(request, right)
         ids = [i for i in request.data.get("ids", []) if isinstance(i, int)][:500]
-        leads = list(Lead.objects.select_for_update().filter(pk__in=ids))
+        leads = list(listing.visible(request.user, acting_role(request)).select_for_update().filter(pk__in=ids))
         people = {u.id: u for u in User.objects.all()}
         for lead in leads:
             if lead.assigned_to_id:
@@ -188,12 +216,12 @@ def _export_request(request):
     if not columns:
         raise ValidationError({"columns": "Pick at least one column."})
     params = {k: str(request.data.get(k) or "") for k in ("from", "to", "source", "status", "kind")} | {"days": "all"}
-    leads = listing.filtered(params, request.user, True).select_related("assigned_to")
+    leads = listing.filtered(params, request.user, acting_role(request)).select_related("assigned_to")
     return leads, columns
 
 
 class ExportPreview(APIView):
-    permission_classes = [IsOwner]
+    permission_classes = [may("export")]
 
     def post(self, request):
         leads, columns = _export_request(request)
@@ -201,13 +229,13 @@ class ExportPreview(APIView):
             {
                 "count": leads.count(),
                 "headings": [excel.COLUMNS[c][0] for c in columns],
-                "rows": [excel.row(lead, columns) for lead in leads[:5]],
+                "rows": [excel.row(lead, columns, acting_role(request).may("numbers")) for lead in leads[:5]],
             }
         )
 
 
 class Exports(APIView):
-    permission_classes = [IsOwner]
+    permission_classes = [may("export")]
 
     def get(self, request):
         links = ExportLink.objects.filter(created_by=request.user)[:5]
@@ -226,7 +254,7 @@ class Exports(APIView):
         token = random.token_urlsafe(32)
         link = ExportLink.objects.create(
             token_hash=secrets.token_hash(token), created_by=request.user, lead_ids=ids, columns=columns,
-            expires_at=timezone.now() + timedelta(minutes=LINK_MINUTES),
+            expires_at=timezone.now() + timedelta(minutes=LINK_MINUTES), full=acting_role(request).may("numbers"),
         )
         return Response({"id": link.id, "token": token, "rows": len(ids), "expires_at": link.expires_at}, status=201)
 
@@ -247,7 +275,7 @@ class Redeem(APIView):
         link = links.get()
         leads = Lead.objects.filter(pk__in=link.lead_ids).select_related("assigned_to")
         response = HttpResponse(
-            excel.workbook(leads, link.columns),
+            excel.workbook(leads, link.columns, link.full),
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
         response["Content-Disposition"] = f'attachment; filename="leads-{timezone.localdate():%Y-%m-%d}.xlsx"'
@@ -264,15 +292,18 @@ class Pulse(APIView):
     def get(self, request):
         from ads.models import ChangeRequest
 
-        owner = acts_as_owner(request)
+        role = acting_role(request)
+        leads = listing.visible(request.user, role)
         mine = Notification.objects.filter(user=request.user)
         return Response(
             {
-                "new": Lead.objects.filter(status=Status.NEW).count(),
+                "new": leads.filter(status=Status.NEW).count(),
                 "unread": mine.filter(read_at=None).count(),
                 "latest": mine.aggregate(m=Max("id"))["m"] or 0,
-                "stamp": f"{Lead.objects.aggregate(m=Max('updated_at'))['m']}/{Lead.objects.count()}",
-                "changes": ChangeRequest.objects.filter(status="pending").count() if owner else 0,
+                "stamp": f"{leads.aggregate(m=Max('updated_at'))['m']}/{leads.count()}",
+                "changes": ChangeRequest.objects.filter(status="pending").count() if role.is_owner else 0,
+                # Changes when the owner edits this role or gives the person another one. The app then reloads the menu.
+                "access": f"{role.pk}/{role.changed_at.timestamp()}",
                 "sample": Lead.objects.filter(is_sample=True).exists(),
             }
         )
@@ -302,7 +333,6 @@ def preferences(prefs):
         "daily_summary_time": f"{prefs.daily_summary_time:%H:%M}",
         "assign_hiring": prefs.assign_hiring,
         "assign_service": prefs.assign_service,
-        "manager_can_call": prefs.manager_can_call,
         "hiring_words": prefs.hiring_words,
         "wa_hiring": prefs.wa_hiring,
         "wa_service": prefs.wa_service,
@@ -310,14 +340,14 @@ def preferences(prefs):
 
 
 class Rules(APIView):
-    permission_classes = [IsOwner]
+    permission_classes = [may("connections")]
 
     def get(self, request):
         return Response(preferences(Preferences.load()))
 
     def patch(self, request):
         prefs, data = Preferences.load(), request.data
-        for name in ("notify_new", "daily_summary", "manager_can_call"):
+        for name in ("notify_new", "daily_summary"):
             if name in data:
                 setattr(prefs, name, bool(data[name]))
         for name in ("hiring_words", "wa_hiring", "wa_service"):

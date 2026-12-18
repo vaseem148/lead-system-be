@@ -2,14 +2,14 @@ from rest_framework.exceptions import NotFound
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.auth import IsOwner
+from accounts.auth import IsOwner, may
 
 from . import changes, reports
 from .models import ChangeRequest
 
 
 class Report(APIView):
-    permission_classes = [IsOwner]
+    permission_classes = [may("campaigns")]
 
     def get(self, request):
         days = {"7": 7, "30": 30, "90": 90}.get(request.query_params.get("days"), 7)
@@ -45,9 +45,9 @@ class Decide(APIView):
 
 
 class AdStatus(APIView):
-    """The owner's own button on the Campaigns page. The app asks 'are you sure' first, so this runs at once."""
+    """The button on the Campaigns page. The app asks 'are you sure' first, so this runs at once."""
 
-    permission_classes = [IsOwner]
+    permission_classes = [may("ads")]
 
     def post(self, request):
         target = changes.find_target(request.data.get("campaign"), request.data.get("ad_set"))

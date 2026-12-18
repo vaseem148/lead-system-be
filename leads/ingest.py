@@ -7,7 +7,7 @@ from django.db import connection, transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
-from accounts.models import User
+from accounts.models import Role, User
 
 from . import alerts, phones
 from .models import CHAT_SOURCES, OPEN_STATUSES, Activity, Kind, Lead, Preferences, Source
@@ -47,8 +47,9 @@ def pick_person(kind, prefs):
     rule = prefs.assign_hiring if kind == Kind.HIRING else prefs.assign_service
     people = User.objects.filter(is_active=True)
     if rule == "share":
+        roles = [role.pk for role in Role.objects.filter(is_owner=False) if role.may("share") and role.sees in ("all", "own", kind)]
         return (
-            people.filter(role=User.MANAGER)
+            people.filter(role__in=roles)
             .annotate(open_leads=Count("leads", filter=Q(leads__status__in=OPEN_STATUSES)))
             .order_by("open_leads", "id")
             .first()

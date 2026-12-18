@@ -22,6 +22,8 @@ urlpatterns = [
     path("api/team", accounts.Team.as_view()),
     path("api/people", accounts.People.as_view()),
     path("api/people/<int:pk>", accounts.Person.as_view()),
+    path("api/roles", accounts.Roles.as_view()),
+    path("api/roles/<int:pk>", accounts.OneRole.as_view()),
     path("api/pulse", leads.Pulse.as_view()),
     path("api/notifications", leads.Notifications.as_view()),
     path("api/leads", leads.Leads.as_view()),

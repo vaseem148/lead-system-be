@@ -4,6 +4,7 @@ from urllib.parse import urlparse
 
 import requests
 from django.conf import settings
+from django.db import transaction
 from django.db.models import F, Q
 from django.utils import timezone
 
@@ -21,7 +22,7 @@ def chat_address_ok(url):
 
 
 def owners():
-    return list(User.objects.filter(is_active=True, role=User.OWNER))
+    return list(User.objects.filter(is_active=True, role__is_owner=True))
 
 
 def tell(people, kind, text, lead=None):
@@ -65,15 +66,20 @@ def waiting_leads(prefs, now=None):
     return Q(status=Status.NEW, received_at__lte=now - timedelta(hours=hours))
 
 
+@transaction.atomic
 def send_reminders(now=None):
-    """Run every minute by the worker. Each lead is mentioned once, then again only after something changes."""
+    """Run every minute by the worker. Each lead is mentioned once, then again only after something changes.
+
+    Leads are marked before anybody is told, so two workers (while a new version starts) never tell it twice."""
     now = now or timezone.now()
     prefs = Preferences.load()
     if prefs.reminder_hours:
-        late = list(
-            Lead.objects.filter(waiting_leads(prefs, now), reminded_at=None, follow_up_at=None, is_sample=False)
+        late = [
+            lead
+            for lead in Lead.objects.filter(waiting_leads(prefs, now), reminded_at=None, follow_up_at=None, is_sample=False)
             .select_related("assigned_to")[:200]
-        )
+            if Lead.objects.filter(pk=lead.pk, reminded_at=None).update(reminded_at=now)
+        ]
         if late:
             for person in {lead.assigned_to for lead in late if lead.assigned_to}:
                 mine = [lead for lead in late if lead.assigned_to == person]
@@ -81,17 +87,17 @@ def send_reminders(now=None):
             _remind([o for o in owners() if o not in {lead.assigned_to for lead in late}], late, prefs)
             names = ", ".join(lead.name for lead in late[:5]) + (f" and {len(late) - 5} more" if len(late) > 5 else "")
             chat(f"Not called for {prefs.reminder_hours} hours: {names}\n{settings.PUBLIC_URL}/?queue=action", prefs)
-            Lead.objects.filter(pk__in=[lead.pk for lead in late]).update(reminded_at=now)
 
+    not_told = Q(follow_up_notified_at=None) | Q(follow_up_notified_at__lt=F("follow_up_at"))
     due = Lead.objects.filter(
-        Q(follow_up_notified_at=None) | Q(follow_up_notified_at__lt=F("follow_up_at")),
+        not_told,
         follow_up_at__lte=now,
         status__in=OPEN_STATUSES,
         is_sample=False,
     ).select_related("assigned_to")[:200]
     for lead in due:
-        tell([lead.assigned_to] if lead.assigned_to else owners(), "follow_up", f"Follow up now: {_about(lead)}", lead)
-        Lead.objects.filter(pk=lead.pk).update(follow_up_notified_at=now)
+        if Lead.objects.filter(not_told, pk=lead.pk).update(follow_up_notified_at=now):
+            tell([lead.assigned_to] if lead.assigned_to else owners(), "follow_up", f"Follow up now: {_about(lead)}", lead)
 
 
 def _remind(people, leads, prefs):
@@ -141,14 +147,13 @@ def send_chat_messages(now=None):
         return
     url = secrets.unseal(Preferences.load().chat_webhook)
     for message in waiting:
-        error = post_to_chat(url, message.text) if url else "No chat address saved"
-        message.tries += 1
-        message.error = error
-        if error:
-            message.next_try_at = now + timedelta(minutes=2**message.tries)
-        else:
-            message.sent_at = now
-        message.save()
+        tries = message.tries + 1
+        again = now + timedelta(minutes=2**tries)
+        # update() as a claim, so two workers can never send the same message twice
+        mine = ChatMessage.objects.filter(pk=message.pk, sent_at=None, tries=message.tries)
+        if mine.update(tries=tries, next_try_at=again):
+            error = post_to_chat(url, message.text) if url else "No chat address saved"
+            ChatMessage.objects.filter(pk=message.pk).update(error=error, sent_at=None if error else now)
 
 
 def post_to_chat(url, text):

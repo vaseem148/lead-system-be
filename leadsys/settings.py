@@ -51,6 +51,8 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    "leadsys.middleware.no_store",
+    "leadsys.middleware.visitor_address",
     "django.middleware.security.SecurityMiddleware",
     "django.middleware.gzip.GZipMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
@@ -100,6 +102,10 @@ X_FRAME_OPTIONS = "DENY"
 
 DATA_UPLOAD_MAX_MEMORY_SIZE = 1024 * 1024
 
+# With the web app on Vercel, the proxy in front of Django sees Vercel's address and not the visitor's.
+# Then set this to X-Vercel-Forwarded-For: the header in which Vercel names the visitor.
+VISITOR_HEADER = env("VISITOR_HEADER")
+
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": ["accounts.auth.SessionAuth"],
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
@@ -107,6 +113,7 @@ REST_FRAMEWORK = {
     "DEFAULT_PARSER_CLASSES": ["rest_framework.parsers.JSONParser"],
     "DEFAULT_THROTTLE_RATES": {
         "login": "10/min",
+        "login_name": "60/hour",
         "website_form": "20/min",
         "redeem": "20/min",
         "contact": "90/hour",
